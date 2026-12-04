@@ -1,0 +1,42 @@
+name: Vedensky Calendar Monitor
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: '2 = test tomorrow and +7 days; 30 = next 30 days including today'
+        type: choice
+        options: ['2', '30']
+        default: '2'
+  schedule:
+    - cron: '17 6 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: vedensky-calendar
+  cancel-in-progress: false
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Collect and write prices
+        env:
+          MONITOR_DAYS: ${{ github.event_name == 'schedule' && '30' || inputs.days }}
+          VEDENSKY_WEBAPP_URL: ${{ secrets.VEDENSKY_WEBAPP_URL }}
+          VEDENSKY_SECRET: ${{ secrets.VEDENSKY_SECRET }}
+        run: python vedensky_calendar.py
+      - name: Save results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hotel-calendar-results
+          path: results/
+          retention-days: 3
