@@ -1,0 +1,92 @@
+name: Competitors Booking Test
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Inspect public booking pages
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+          from urllib.parse import urlencode
+          from playwright.sync_api import sync_playwright
+          import json, re
+
+          hotels = {
+              'regina': ('https://familinn.ru/reservation/', {'hotel_id': '177'}),
+              'miris': ('https://miris-hotel.ru/booking/', {}),
+              'tradition': ('https://www.traditionhotel.ru/booking/', {})
+          }
+          today = datetime.now(ZoneInfo('Europe/Moscow')).date()
+          months = 'января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split()
+          def day(d):
+              return rf'0?{d.day}\s+{months[d.month-1]}'
+          def normalize(s):
+              return ' '.join(s.split())
+          def date_matches(text, arrival):
+              pattern = day(arrival) + r'\s*[—–-]\s*' + day(arrival + timedelta(days=1))
+              return bool(re.search(pattern, normalize(text), re.I) and re.search(r'Гости\s+2\s+взрослых', normalize(text), re.I))
+          out = Path('results')
+          report = []
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              for hotel, (base, extra) in hotels.items():
+                  for offset in (1, 7):
+                      arrival = today + timedelta(days=offset)
+                      url = base + '?' + urlencode({**extra, 'date': arrival.isoformat(), 'nights': 1, 'adults': 2})
+                      stem = f'{hotel}-{arrival}'
+                      page = browser.new_page(locale='ru-RU', timezone_id='Europe/Moscow', viewport={'width': 1440, 'height': 1000})
+                      status = {'hotel': hotel, 'arrival': str(arrival), 'requested_url': url}
+                      text = ''
+                      try:
+                          response = page.goto(url, wait_until='domcontentloaded', timeout=60000)
+                          status['http'] = response.status if response else None
+                          for attempt in range(6):
+                              page.wait_for_timeout(5000)
+                              texts = []
+                              for frame in page.frames:
+                                  try:
+                                      texts.append(frame.locator('body').inner_text(timeout=3000))
+                                  except Exception:
+                                      pass
+                              text = '\n\n'.join(texts)
+                              if date_matches(text, arrival) and ('1 ночь / 2 гостя' in normalize(text) or 'распродано' in text.lower()):
+                                  break
+                          status['displayed_date_and_guests_match'] = date_matches(text, arrival)
+                          status['night_price_marker'] = '1 ночь / 2 гостя' in normalize(text)
+                          status['final_url'] = page.url.split('#')[0]
+                      except Exception as exc:
+                          status['error'] = type(exc).__name__
+                      finally:
+                          (out / f'{stem}.txt').write_text(text, encoding='utf-8')
+                          try:
+                              page.screenshot(path=str(out / f'{stem}.png'), full_page=True, timeout=10000)
+                          except Exception as exc:
+                              status['screenshot_error'] = type(exc).__name__
+                          page.close()
+                      report.append(status)
+                      print(json.dumps(status, ensure_ascii=False), flush=True)
+              browser.close()
+          (out / 'report.json').write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+          PY
+      - name: Save diagnostic results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: competitors-results
+          path: results/
+          retention-days: 3
