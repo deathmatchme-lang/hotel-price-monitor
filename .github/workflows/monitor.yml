@@ -1,0 +1,97 @@
+
+name: Vedensky Hotel Monitor
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+
+      - name: Check hotel prices
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+
+          today = datetime.now(ZoneInfo("Europe/Moscow")).date()
+
+          with sync_playwright() as p:
+              browser = p.chromium.launch(headless=True)
+              page = browser.new_page(
+                  locale="ru-RU",
+                  timezone_id="Europe/Moscow",
+                  viewport={"width": 1440, "height": 1000}
+              )
+
+              for offset in [1, 7]:
+                  arrival = today + timedelta(days=offset)
+                  url = (
+                      "https://vedenskyhotel.ru/booking"
+                      f"?date={arrival}&nights=1&adults=2"
+                  )
+
+                  print("Checking:", url)
+
+                  try:
+                      response = page.goto(
+                          url,
+                          wait_until="domcontentloaded",
+                          timeout=60000
+                      )
+                      print("HTTP:", response.status if response else "?")
+                      page.wait_for_timeout(25000)
+
+                      page.screenshot(
+                          path=f"results/{arrival}.png",
+                          full_page=True
+                      )
+
+                      texts = []
+                      for frame in page.frames:
+                          try:
+                              texts.append(
+                                  frame.locator("body").inner_text(
+                                      timeout=5000
+                                  )
+                              )
+                          except Exception:
+                              pass
+
+                      text = "\n\n".join(texts)
+                      Path(f"results/{arrival}.txt").write_text(
+                          text, encoding="utf-8"
+                      )
+                      print(text[:12000])
+
+                  except Exception as e:
+                      print("ERROR:", str(e))
+
+              browser.close()
+          PY
+
+      - name: Save results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hotel-results
+          path: results/
+          retention-days: 3
