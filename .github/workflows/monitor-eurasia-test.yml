@@ -1,0 +1,95 @@
+name: Eurasia Booking Test
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/monitor-eurasia-test.yml']
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Inspect official Eurasia booking
+        run: |
+          mkdir -p results
+          python - <<'PY'
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+          from pathlib import Path
+          from urllib.parse import urlencode, urlsplit, urlunsplit
+          from playwright.sync_api import sync_playwright
+          import json, re
+
+          today = datetime.now(ZoneInfo('Europe/Moscow')).date()
+          months = 'января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split()
+          def day(d):
+              return rf'(?<!\d)0?{d.day}\s+{months[d.month-1]}'
+          def clean_url(url):
+              u = urlsplit(url)
+              return urlunsplit((u.scheme,u.netloc,u.path,'',''))
+          def text_frames(page):
+              chunks=[]
+              for frame in page.frames:
+                  try:
+                      chunks.append((clean_url(frame.url),frame.locator('body').inner_text(timeout=3000)))
+                  except Exception:
+                      pass
+              return chunks
+          def confirmed(text, date):
+              text=' '.join(text.split())
+              return bool(re.search(day(date)+r'\s*[—–-]\s*'+day(date+timedelta(days=1)),text,re.I) and re.search(r'Гости\s+2\s+взрослых',text,re.I))
+          out=Path('results')
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              for offset in (1,7):
+                  arrival=today+timedelta(days=offset)
+                  url='https://veronahotel-spb.ru/eurasiaspb?'+urlencode({'date':str(arrival),'nights':1,'adults':2})
+                  page=browser.new_page(locale='ru-RU',timezone_id='Europe/Moscow',viewport={'width':1440,'height':1000})
+                  stem=out/f'eurasia-{arrival}'
+                  report={'arrival':str(arrival),'requested_url':url}
+                  chunks=[]
+                  try:
+                      response=page.goto(url,wait_until='domcontentloaded',timeout=45000)
+                      report['http']=response.status if response else None
+                      for i in range(5):
+                          page.wait_for_timeout(4000)
+                          chunks=text_frames(page)
+                          if any(confirmed(t,arrival) and 'Выберите номер' in t for _,t in chunks):
+                              break
+                      report['date_and_guests_match']=any(confirmed(t,arrival) for _,t in chunks)
+                      report['has_room_selection']=any('Выберите номер' in t for _,t in chunks)
+                      report['frames']=[u for u,_ in chunks]
+                      report['booking_links']=[]
+                      for frame in page.frames:
+                          try:
+                              links=frame.locator('a[href]').evaluate_all("(els) => els.filter(e => /брониров|заброниров|найти номер|проверить наличие|book now/i.test(e.innerText || '')).slice(0,20).map(e => ({text:e.innerText,href:e.href}))")
+                              report['booking_links'].extend({'text':x['text'],'url':clean_url(x['href'])} for x in links)
+                          except Exception:
+                              pass
+                  except Exception as e:
+                      report['error']=type(e).__name__
+                  finally:
+                      stem.with_suffix('.txt').write_text('\n\n'.join('FRAME '+u+'\n'+t for u,t in chunks),encoding='utf-8')
+                      try: page.screenshot(path=str(stem.with_suffix('.png')),full_page=True,timeout=15000)
+                      except Exception: pass
+                      stem.with_suffix('.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
+                      print(json.dumps(report,ensure_ascii=False),flush=True)
+                      page.close()
+              browser.close()
+          PY
+      - name: Save diagnostic files
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eurasia-results
+          path: results/
+          retention-days: 3
