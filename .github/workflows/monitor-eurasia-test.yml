@@ -9,81 +9,130 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install Playwright
-        run: |
+      - run: |
           pip install playwright
           python -m playwright install --with-deps chromium
-      - name: Inspect official Eurasia booking
+      - name: Discover and verify Eurasia booking
         run: |
           mkdir -p results
           python - <<'PY'
+          import json, re
           from datetime import datetime, timedelta
           from zoneinfo import ZoneInfo
           from pathlib import Path
-          from urllib.parse import urlencode, urlsplit, urlunsplit
+          from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
           from playwright.sync_api import sync_playwright
-          import json, re
-
-          today = datetime.now(ZoneInfo('Europe/Moscow')).date()
-          months = 'января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split()
+          SITE='https://veronahotel-spb.ru/eurasiaspb'
+          OUT=Path('results')
+          today=datetime.now(ZoneInfo('Europe/Moscow')).date()
+          months='января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split()
           def day(d):
               return rf'(?<!\d)0?{d.day}\s+{months[d.month-1]}'
-          def clean_url(url):
-              u = urlsplit(url)
-              return urlunsplit((u.scheme,u.netloc,u.path,'',''))
-          def text_frames(page):
-              chunks=[]
-              for frame in page.frames:
-                  try:
-                      chunks.append((clean_url(frame.url),frame.locator('body').inner_text(timeout=3000)))
-                  except Exception:
-                      pass
-              return chunks
-          def confirmed(text, date):
-              text=' '.join(text.split())
-              return bool(re.search(day(date)+r'\s*[—–-]\s*'+day(date+timedelta(days=1)),text,re.I) and re.search(r'Гости\s+2\s+взрослых',text,re.I))
-          out=Path('results')
+          def safe_link(url):
+              u=urlsplit(url)
+              q=[(k,v) for k,v in parse_qsl(u.query) if k.lower() in ('hotel','hotel_id','hotelid','provider','providerid','provider-id','propertyid','property','date','nights','adults','lang','language','currency')]
+              return urlunsplit((u.scheme,u.netloc,u.path,urlencode(q),''))
+          def with_dates(url,d):
+              u=urlsplit(url)
+              q=dict(parse_qsl(u.query,keep_blank_values=True))
+              q.update(date=str(d),nights='1',adults='2')
+              for k in ('children','children-age','promo-code-plain','be-room','be-offer','room-type','special-offer','arrival-date-offset'):
+                  q.pop(k,None)
+              return urlunsplit((u.scheme,u.netloc,u.path,urlencode(q),u.fragment))
+          def is_tl(url):
+              host=urlsplit(url).hostname or ''
+              return host.endswith('.tlintegration.ru') or host.endswith('.tlintegration.com') or host.endswith('.travelline.ru')
+          def body(frame):
+              try:
+                  return frame.locator('body').inner_text(timeout=3000)
+              except Exception:
+                  return ''
+          def inspect(page,d):
+              for f in page.frames:
+                  if f!=page.main_frame and not is_tl(f.url):
+                      continue
+                  t=body(f)
+                  lines=[' '.join(l.split()) for l in t.splitlines() if l.strip()]
+                  for i,l in enumerate(lines):
+                      if not re.fullmatch(r'Заезд\s*[—–-]\s*Выезд',l,re.I): continue
+                      h=' '.join(lines[i+1:i+9])
+                      if not re.search(day(d)+r'\s*[—–-]\s*'+day(d+timedelta(days=1)),h,re.I) or not re.search(r'Гости\s+2\s+взрослых',h,re.I) or 'RUB' not in h: continue
+                      if 'Выберите номер' not in lines: continue
+                      start=lines.index('Выберите номер')
+                      end=next((k for k in range(start,len(lines)) if 'Booking Engine' in lines[k]),len(lines))
+                      section=lines[start:end]
+                      nums=[]
+                      for n,l in enumerate(section):
+                          m=re.fullmatch(r'от\s+(\d[\d ]*(?:[,.]\d{1,2})?)\s*₽',l,re.I)
+                          if m and re.search(r'1\s+ночь\s*/\s*2\s+гостя',' '.join(section[n+1:n+4]),re.I):
+                              nums.append(float(m.group(1).replace(' ','').replace(',','.')))
+                      return {'header':h,'prices':nums,'min':min(nums) if nums else None,'excerpt':'\n'.join(section)[:12000], 'frame':safe_link(f.url)}
+              return None
+          def newpage(browser):
+              page=browser.new_page(locale='ru-RU',timezone_id='Europe/Moscow',viewport={'width':1440,'height':1000})
+              def route(r):
+                  host=urlsplit(r.request.url).hostname or ''
+                  if r.request.resource_type in ('image','media','font') or host.endswith('yandex.ru') or host.endswith('yastatic.net') or host.endswith('hotjar.com'):
+                      r.abort()
+                  else:
+                      r.continue_()
+              page.route('**/*',route)
+              return page
           with sync_playwright() as p:
               browser=p.chromium.launch(headless=True)
-              for offset in (1,7):
-                  arrival=today+timedelta(days=offset)
-                  url='https://veronahotel-spb.ru/eurasiaspb?'+urlencode({'date':str(arrival),'nights':1,'adults':2})
-                  page=browser.new_page(locale='ru-RU',timezone_id='Europe/Moscow',viewport={'width':1440,'height':1000})
-                  stem=out/f'eurasia-{arrival}'
-                  report={'arrival':str(arrival),'requested_url':url}
-                  chunks=[]
+              page=newpage(browser)
+              try:
+                  page.goto(with_dates(SITE,today+timedelta(days=1)),wait_until='domcontentloaded',timeout=65000)
+              except Exception:
+                  pass
+              links=[]
+              for _ in range(10):
+                  page.wait_for_timeout(3000)
                   try:
-                      response=page.goto(url,wait_until='domcontentloaded',timeout=45000)
-                      report['http']=response.status if response else None
-                      for i in range(5):
-                          page.wait_for_timeout(4000)
-                          chunks=text_frames(page)
-                          if any(confirmed(t,arrival) and 'Выберите номер' in t for _,t in chunks):
-                              break
-                      report['date_and_guests_match']=any(confirmed(t,arrival) for _,t in chunks)
-                      report['has_room_selection']=any('Выберите номер' in t for _,t in chunks)
-                      report['frames']=[u for u,_ in chunks]
-                      report['booking_links']=[]
-                      for frame in page.frames:
-                          try:
-                              links=frame.locator('a[href]').evaluate_all("(els) => els.filter(e => /брониров|заброниров|найти номер|проверить наличие|book now/i.test(e.innerText || '')).slice(0,20).map(e => ({text:e.innerText,href:e.href}))")
-                              report['booking_links'].extend({'text':x['text'],'url':clean_url(x['href'])} for x in links)
-                          except Exception:
-                              pass
-                  except Exception as e:
-                      report['error']=type(e).__name__
-                  finally:
-                      stem.with_suffix('.txt').write_text('\n\n'.join('FRAME '+u+'\n'+t for u,t in chunks),encoding='utf-8')
-                      try: page.screenshot(path=str(stem.with_suffix('.png')),full_page=True,timeout=15000)
-                      except Exception: pass
-                      stem.with_suffix('.json').write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8')
-                      print(json.dumps(report,ensure_ascii=False),flush=True)
+                      links=page.locator('a[href]').evaluate_all("(els)=>els.map(e=>({text:(e.innerText||e.textContent||'').trim(),url:e.href})).filter(x=>/найти номер|заброниров|бронирован/i.test(x.text)&&/tlintegration|travelline/i.test(x.url))")
+                  except Exception:
+                      pass
+                  if links: break
+              links=[x for x in links if is_tl(x['url'])]
+              print('BOOKING_LINKS '+json.dumps([{'text':x['text'][:100],'url':safe_link(x['url'])} for x in links],ensure_ascii=False),flush=True)
+              print('BOOKING_FRAMES '+json.dumps([safe_link(f.url) for f in page.frames if is_tl(f.url)],ensure_ascii=False),flush=True)
+              try:
+                  html=page.content()
+                  snippets=[]
+                  for m in re.finditer(r'(?i)(?:hotel(?:Id|_id|-id)|provider(?:Id|_id|-id)|property(?:Id|_id|-id))["\x27\s:=&]+(\d{2,10})',html):
+                      snippets.append(m.group(0))
+                  print('PUBLIC_PROPERTY_IDS '+json.dumps(sorted(set(snippets))[:30],ensure_ascii=False),flush=True)
+              except Exception: pass
+              page.close()
+              for offset in (1,7):
+                  d=today+timedelta(days=offset)
+                  results=[]
+                  candidates=[x['url'] for x in links if urlsplit(x['url']).path in ('','/')]
+                  candidates.append(SITE)
+                  for url in list(dict.fromkeys(candidates))[:3]:
+                      page=newpage(browser)
+                      try:
+                          page.goto(with_dates(url,d),wait_until='domcontentloaded',timeout=60000)
+                      except Exception:
+                          pass
+                      result=None
+                      for i in range(10):
+                          page.wait_for_timeout(3000)
+                          result=inspect(page,d)
+                          if result and result['min']: break
+                      texts=[body(f)[:18000] for f in page.frames if f==page.main_frame or is_tl(f.url)]
+                      (OUT/f'{d}-{len(results)}.txt').write_text('\n\n'.join(texts),encoding='utf-8')
+                      item={'arrival':str(d),'source':safe_link(url),'result':result,'hotel_text':[l[:200] for t in texts for l in t.splitlines() if re.search(r'еврази|eurasia|гатчинск|верона',l,re.I)][:12]}
+                      results.append(item)
+                      print('RESULT '+json.dumps(item,ensure_ascii=False),flush=True)
                       page.close()
+                      if result and result['min']: break
+                  (OUT/f'{d}.json').write_text(json.dumps(results,ensure_ascii=False,indent=2),encoding='utf-8')
               browser.close()
           PY
       - name: Save diagnostic files
@@ -92,4 +141,4 @@ jobs:
         with:
           name: eurasia-results
           path: results/
-          retention-days: 3
+          retention-days: 7
