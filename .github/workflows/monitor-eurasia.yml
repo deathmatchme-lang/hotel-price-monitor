@@ -1,0 +1,52 @@
+name: Eurasia Calendar Monitor
+on:
+  workflow_dispatch:
+    inputs:
+      days:
+        description: '2 = verification; 30 = full calendar'
+        type: choice
+        options: ['2', '30']
+        default: '2'
+      write:
+        description: 'Write verified data to Google Sheets (requires updated Apps Script)'
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths: ['eurasia_calendar.py', '.github/workflows/monitor-eurasia.yml']
+  schedule:
+    - cron: '47 6 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: eurasia-calendar
+  cancel-in-progress: false
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check collector syntax
+        run: python -m py_compile eurasia_calendar.py
+      - name: Install Playwright
+        run: |
+          pip install playwright
+          python -m playwright install --with-deps chromium
+      - name: Collect verified public rates
+        env:
+          MONITOR_DAYS: ${{ github.event_name == 'schedule' && '30' || inputs.days || '2' }}
+          MONITOR_WRITE: ${{ github.event_name == 'schedule' && 'true' || inputs.write && 'true' || 'false' }}
+          VEDENSKY_WEBAPP_URL: ${{ secrets.VEDENSKY_WEBAPP_URL }}
+          VEDENSKY_SECRET: ${{ secrets.VEDENSKY_SECRET }}
+        run: python eurasia_calendar.py
+      - name: Save results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eurasia-calendar-results
+          path: results/
+          retention-days: 7
